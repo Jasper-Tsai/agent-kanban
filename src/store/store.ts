@@ -62,11 +62,16 @@ export class KanbanStore {
   private eventListeners = new Set<EventListener>();
   private es: EventSource | null = null;
   private hadError = false;
+  private session = new AbortController();
   private toastSeq = 0;
   readonly rest: RestClient;
 
   constructor(fetchImpl?: (i: string, init?: RequestInit) => Promise<Response>) {
-    this.rest = createRestClient({ fetchImpl, onUnauthorized: () => this.handleUnauthorized() });
+    this.rest = createRestClient({
+      fetchImpl,
+      sessionSignal: () => this.session.signal,
+      onUnauthorized: () => this.handleUnauthorized(),
+    });
   }
 
   
@@ -88,8 +93,7 @@ export class KanbanStore {
 
   private handleUnauthorized() {
     if (this.state.auth === 'in') {
-      this.disconnect();
-      this.set({ auth: 'out', loaded: false, projects: [], cards: [] });
+      this.endSession();
     }
   }
 
@@ -98,6 +102,7 @@ export class KanbanStore {
     try {
       await this.rest.get('/auth/me');
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
       if (e instanceof ApiFailure && e.status === 401) this.set({ auth: 'out' });
       else this.set({ auth: 'out', error: tr('ui184') });
       return;
@@ -139,6 +144,7 @@ export class KanbanStore {
   }
 
   private handleInitialLoadFailure(e: unknown) {
+    if (e instanceof DOMException && e.name === 'AbortError') return;
     const error = this.loadErrorMessage(e);
     if (e instanceof ApiFailure && e.status === 401) {
       this.disconnect();
@@ -153,27 +159,36 @@ export class KanbanStore {
   }
 
   async logout() {
+    const { signal } = this.session;
     try {
       await this.rest.post('/auth/logout', {});
     } catch {
       /* ignore */
     }
+    if (!signal.aborted) this.endSession();
+  }
+
+  private endSession() {
     this.disconnect();
-    this.set({ auth: 'out', loaded: false, projects: [], cards: [], toasts: [] });
+    this.state.confirm?.resolve(false);
+    this.set({ ...INITIAL, auth: 'out' });
   }
 
   
   async loadAll() {
+    const { signal } = this.session;
     const [p, c] = await Promise.all([this.rest.get<{ projects: Project[] }>('/projects'), this.rest.get<{ cards: Card[] }>('/cards')]);
+    if (signal.aborted) return;
     this.set({ projects: p.projects, cards: c.cards, loaded: true, error: null, lastSyncAt: new Date().toISOString(), version: this.state.version + 1 });
   }
 
   // ---- SSE ----
   connect() {
-    if (this.es || typeof EventSource === 'undefined') return;
+    if (this.state.auth !== 'in' || this.es || typeof EventSource === 'undefined') return;
     const es = new EventSource('/api/v1/stream');
     this.es = es;
     es.onopen = () => {
+      if (this.es !== es) return;
       this.set({ connected: true });
       if (this.hadError) {
         this.hadError = false;
@@ -181,10 +196,12 @@ export class KanbanStore {
       }
     };
     es.onerror = () => {
+      if (this.es !== es) return;
       this.hadError = true;
       this.set({ connected: false });
     };
     es.addEventListener('kanban', (m) => {
+      if (this.es !== es) return;
       try {
         this.applyBroadcast(JSON.parse((m as MessageEvent).data));
       } catch {
@@ -194,6 +211,9 @@ export class KanbanStore {
   }
 
   disconnect() {
+    this.session.abort();
+    this.session = new AbortController();
+    this.hadError = false;
     this.es?.close();
     this.es = null;
     this.set({ connected: false });
@@ -201,8 +221,10 @@ export class KanbanStore {
 
   
   async refreshProjects() {
+    const { signal } = this.session;
     try {
       const r = await this.rest.get<{ projects: Project[] }>('/projects');
+      if (signal.aborted) return;
       for (const p of r.projects) this.upsertProject(p, false);
       this.set({ version: this.state.version + 1 });
     } catch {
@@ -252,6 +274,7 @@ export class KanbanStore {
     this.set({ toasts: this.state.toasts.filter((t) => t.id !== id) });
   }
   error(e: unknown) {
+    if (e instanceof DOMException && e.name === 'AbortError') return;
     this.pushToast({ actor: null, text: e instanceof Error ? e.message : String(e), kind: 'error' });
   }
 
@@ -313,19 +336,37 @@ export class KanbanStore {
     const card = prev.find((c) => c.id === id);
     if (!card) return false;
     const { position } = computePosition(column, nb);
-    this.set({ cards: prev.map((c) => (c.id === id ? { ...c, status, position } : c)) });
+    const { signal } = this.session;
+    const optimistic = { ...card, status, position };
+    this.set({ cards: prev.map((c) => (c === card ? optimistic : c)) });
     try {
       const body: Record<string, unknown> = { status };
       if (nb.before_id) body.before_id = nb.before_id;
       else if (nb.after_id) body.after_id = nb.after_id;
       const r = await this.rest.post<{ card: Card }>(`/cards/${id}/move`, body);
-      this.upsertCards([r.card]);
-      return true;
+      if (signal.aborted) return false;
+      if (this.state.cards.includes(optimistic)) this.upsertCards([r.card]);
+      // A superseded move must not trigger the UI's follow-up unblock action.
+      return this.state.cards.find((c) => c.id === id)?.status === status;
     } catch (e) {
-      this.set({ cards: prev });
-      void this.loadAll().catch(() => {});
+      if (signal.aborted) return false;
+      // Only undo our own optimistic object, never other moves, live edits or archives.
+      if (this.state.cards.includes(optimistic)) {
+        this.set({ cards: this.state.cards.map((c) => (c === optimistic ? card : c)) });
+        void this.reconcileMove(card);
+      }
       this.error(e);
       return false;
+    }
+  }
+
+  // A lost response doesn't tell us if the move committed. Recheck just this card.
+  private async reconcileMove(expected: Card) {
+    try {
+      const { card } = await this.rest.get<{ card: Card }>(`/cards/${expected.id}`);
+      if (this.state.cards.includes(expected)) this.upsertCards([card]);
+    } catch {
+      // Offline: keep the rollback. Reconnection refreshes the complete board.
     }
   }
 }

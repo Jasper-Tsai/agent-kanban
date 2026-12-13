@@ -18,7 +18,7 @@ export interface RestClient {
 }
 
 
-export function createRestClient(opts: { fetchImpl?: FetchLike; actor?: 'webmcp'; onUnauthorized?: () => void; base?: string }): RestClient {
+export function createRestClient(opts: { fetchImpl?: FetchLike; actor?: 'webmcp'; onUnauthorized?: () => void; sessionSignal?: () => AbortSignal; base?: string }): RestClient {
   const fetchImpl: FetchLike = opts.fetchImpl ?? ((i, init) => fetch(i, init));
   const base = opts.base ?? '/api/v1';
   async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -29,13 +29,18 @@ export function createRestClient(opts: { fetchImpl?: FetchLike; actor?: 'webmcp'
       headers['Content-Type'] = 'application/json';
       payload = JSON.stringify(body);
     }
+    // Retain the signal for this request, even if another login starts while reading the body.
+    const signal = opts.sessionSignal?.();
     let res: Response;
+    let text: string;
     try {
-      res = await fetchImpl(base + path, { method, headers, body: payload, credentials: 'same-origin' });
+      res = await fetchImpl(base + path, { method, headers, body: payload, credentials: 'same-origin', signal });
+      text = await res.text();
     } catch (e) {
+      signal?.throwIfAborted();
       throw new ApiFailure(0, 'network', tr('ui184'));
     }
-    const text = await res.text();
+    signal?.throwIfAborted();
     let json: any = null;
     try {
       json = text ? JSON.parse(text) : null;
