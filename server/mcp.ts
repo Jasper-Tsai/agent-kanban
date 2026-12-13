@@ -183,15 +183,15 @@ function buildServer(deps: McpDeps, actor: Actor): Server {
   const server = new Server({ name: 'agent-kanban', version: deps.version }, { capabilities: { tools: {} }, instructions: MCP_INSTRUCTIONS });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: MCP_TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (req): Promise<CallToolResult> => {
-    const handler = HANDLERS[req.params.name];
+    const handler = Object.hasOwn(HANDLERS, req.params.name) ? HANDLERS[req.params.name] : undefined;
     if (!handler) return toolError(`Unknown tool: ${req.params.name}`);
     try {
       const data = handler(req.params.arguments, deps.store, actor);
       return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
     } catch (e) {
       if (e instanceof ApiError) return toolError(`${e.message} (${e.code})`);
-      // Log only the tool name and error message; never log argument contents.
-      deps.log?.(`[mcp-error] ${req.params.name}: ${(e as Error).message}`);
+      // Errors can include request data or SQL; log only the registered tool name.
+      deps.log?.(`[mcp-error] ${req.params.name}: internal failure`);
       return toolError('Internal server error');
     }
   });
